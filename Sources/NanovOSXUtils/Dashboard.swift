@@ -19,6 +19,15 @@ final class Dashboard {
   private var summary: Usage.Summary?
   private var account = Account()
   private var accountStamp: Date?
+  /// What each account uuid is called: a config name first, then the email this Mac has
+  /// signed in with (kept in the cache, grown whenever ~/.claude.json names one), then the
+  /// uuid's first eight characters.
+  private var emails: [String: String] = [:]
+  private var configNames: [String: String] = [:]
+  private static var emailsURL: URL {
+    FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+      .appendingPathComponent("dev.nanov.osx-utils/account-emails.json")
+  }
   /// Plan limits from the `claude` CLI; made on first opening.
   private lazy var limits: Limits = {
     let l = Limits()
@@ -51,6 +60,37 @@ final class Dashboard {
     self.agents = agents
     self.usage = usage
     usage.onChange = { [weak self] in self?.dataChanged() }
+    if let data = try? Data(contentsOf: Self.emailsURL),
+       let map = try? JSONDecoder().decode([String: String].self, from: data) {
+      emails = map
+    }
+  }
+
+  /// What an account uuid is called on the cards.
+  private func accountLabel(_ uuid: String) -> String {
+    if uuid.isEmpty { return "Unattributed" }
+    if let n = configNames[uuid], !n.isEmpty { return n }
+    if let e = emails[uuid] { return e }
+    return String(uuid.prefix(8))
+  }
+
+  /// Remembers the signed-in account's email and keeps the cache file current.
+  private func remember(email: String, for uuid: String) {
+    guard emails[uuid] != email else { return }
+    emails[uuid] = email
+    if let data = try? JSONEncoder().encode(emails) {
+      try? FileManager.default.createDirectory(at: Self.emailsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try? data.write(to: Self.emailsURL, options: .atomic)
+    }
+  }
+
+  /// Config names are cheap to read and only change when the file is saved, so they're
+  /// read per opening (see `open` and `render`) rather than watched.
+  private func readNames() {
+    if let data = try? Data(contentsOf: Config.url),
+       let config = try? JSONDecoder().decode(Config.self, from: data) {
+      configNames = config.accountNames
+    }
   }
 
   // MARK: - Open / close
@@ -61,6 +101,7 @@ final class Dashboard {
     closeWork?.cancel()
     if isOpen { return }
     self.zone = zone
+    readNames()
     agents.scanProcesses()
     screenFrame = screen.frame
     self.screen = screen
@@ -154,6 +195,9 @@ final class Dashboard {
         guard let self else { return }
         self.account = a
         self.accountStamp = stamp
+        // Another account of ours just signed in: remember its email for the per-account
+        // split, which outlives the sign-in in the cache.
+        if let uuid = a.uuid, let email = a.email { self.remember(email: email, for: uuid) }
         if self.isOpen { self.build() }
       }
     }
@@ -229,6 +273,23 @@ final class Dashboard {
       let trend = trendCard(s)
       place(trend)
       y += trend.frame.height + Self.gap
+      // A card per account, when the period saw more than one.
+      let accounts = s.accounts.filter { $0.cost > 0 }
+      if accounts.count > 1 {
+        let total = max(accounts.reduce(0) { $0 + $1.cost }, 0.000_001)
+        let n = min(accounts.count, 4)
+        let w = (Self.full - Self.gap * CGFloat(n - 1)) / CGFloat(n)
+        var x = m
+        var h: CGFloat = 0
+        for (i, a) in accounts.prefix(n).enumerated() {
+          let card = accountStatCard(a, index: i, total: total, width: w)
+          card.frame.origin = NSPoint(x: x, y: y)
+          doc.addSubview(card)
+          x += w + Self.gap
+          h = max(h, card.frame.height)
+        }
+        y += h + Self.gap
+      }
       let models = rankCard(symbol: "cpu", title: "Models", rows: s.models, color: Style.accentBar)
       place(models)
       place(rankCard(symbol: "folder", title: "Projects", rows: s.projects, color: Style.white),
@@ -290,6 +351,12 @@ final class Dashboard {
   }
 
   // MARK: Account
+
+  /// The legend colour for the i-th account: a step down the orange ramp, grey for history
+  /// from before transcripts recorded an account.
+  private static func accountShade(_ i: Int, uuid: String) -> NSColor {
+    uuid.isEmpty ? Style.grey : [Style.orange, Style.accent, Style.orangeDeep, Style.orangeDusk][min(3, i)]
+  }
 
   /// Claude: plan limits on top, then what the selected period would cost at API prices.
   private func accountCard(width: CGFloat) -> Card {
@@ -465,6 +532,36 @@ final class Dashboard {
     let update = { updates.forEach { $0() } }
     update()
     tickers.append(update)
+    return c
+  }
+
+  // MARK: Accounts
+
+  /// One card per Claude account in the period: its spend, its share and its shade of orange.
+  private func accountStatCard(_ a: (name: String, cost: Double), index i: Int, total: Double,
+                               width: CGFloat) -> Card {
+    let c = Card(width: width, height: 96)
+    let shade = Self.accountShade(i, uuid: a.name)
+    let dot = Shapes(frame: NSRect(x: 15, y: 13, width: 6, height: 6))
+    dot.rect(dot.bounds, color: shade, radius: 3)
+    c.addSubview(dot)
+    let l = label(accountLabel(a.name), size: 11, weight: .semibold, color: Style.white)
+    l.frame = NSRect(x: 27, y: 19 - l.frame.height / 2, width: min(l.frame.width, width - 40), height: l.frame.height)
+    c.addSubview(l)
+    let big = label(Format.money(a.cost), size: 20, weight: .semibold, color: Style.white, digits: true)
+    big.frame.origin = NSPoint(x: 14, y: 32)
+    c.addSubview(big)
+    let share = Int((a.cost / total * 100).rounded())
+    let pct = label("\(share)% of spend", size: 10.5, weight: .medium, color: Style.grey)
+    pct.frame.origin = NSPoint(x: 14, y: big.frame.maxY + 4)
+    c.addSubview(pct)
+    let bar = Shapes(frame: NSRect(x: 14, y: pct.frame.maxY + 6, width: width - 28, height: 3.5))
+    bar.rect(bar.bounds, color: Style.track, radius: 2)
+    let fraction = min(1, a.cost / total)
+    if fraction > 0 {
+      bar.rect(NSRect(x: 0, y: 0, width: max(4, bar.bounds.width * fraction), height: 3.5), color: shade, radius: 2)
+    }
+    c.addSubview(bar)
     return c
   }
 
@@ -747,6 +844,7 @@ final class Dashboard {
   /// Draws the dashboard with live data into a PNG, for checking the layout without a screen.
   func render(to path: String, period p: Usage.Period, done: @escaping () -> Void) {
     period = p
+    readNames()
     usage.refresh()
     limits.refreshIfStale()
     cursor.refreshIfStale()
@@ -760,6 +858,7 @@ final class Dashboard {
         }
         summary = s
         account = Account.read(NSHomeDirectory() + "/.claude.json")
+        if let uuid = account.uuid, let email = account.email { remember(email: email, for: uuid) }
         let w = DashboardWindow()
         let root = RootView(frame: NSRect(x: 0, y: 0, width: Silhouette.envelopeWidth(Self.width), height: 400))
         w.contentView = root
@@ -794,9 +893,10 @@ final class Dashboard {
 
 // MARK: - Account
 
-/// Email and plan from ~/.claude.json. Only the `oauthAccount` object is looked at; the
-/// file holds no credentials (those are in the keychain, which we don't touch).
+/// Email, account uuid and plan from ~/.claude.json. Only the `oauthAccount` object is
+/// looked at; the file holds no credentials (those are in the keychain, which we don't touch).
 struct Account {
+  var uuid: String?
   var email: String?
   var plan: String?
 
@@ -817,6 +917,7 @@ struct Account {
       return j < end ? String(decoding: data[i + 1..<j], as: UTF8.self) : nil
     }
     var a = Account()
+    a.uuid = value("accountUuid")
     a.email = value("emailAddress")
     a.plan = value("planDisplayName")
     if a.plan?.isEmpty ?? true {
@@ -1234,6 +1335,8 @@ private enum Style {
   static let accentBar = rgb(0xC8846A)
   static let accentDim = rgb(0x6E4A3C)
   static let orange = rgb(0xF4A759)
+  static let orangeDeep = rgb(0xB06A3F)
+  static let orangeDusk = rgb(0x7C4A2E)
   static let red = rgb(0xE5534B)
   static let grey1 = rgb(0x494949)
   static let grey4 = rgb(0xBABABA)

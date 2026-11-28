@@ -40,6 +40,8 @@ final class Usage {
     var trendLabels: [String] = []
     var models: [(name: String, cost: Double)] = []
     var projects: [(name: String, cost: Double)] = []
+    /// Cost per account (uuid, empty for sessions older than owner lines), largest first.
+    var accounts: [(name: String, cost: Double)] = []
     /// Cost per day for the activity grid, from `gridStart` (a week start) to today.
     var days: [Double] = []
     var gridStart = Date()
@@ -80,6 +82,10 @@ final class Usage {
   private var modelPrice: [Int] = [] // index into `prices`, -1 when unknown
   private var projects: [String] = []
   private var projectIndex: [String: Int] = [:]
+  /// Claude accounts seen in transcripts, by uuid. Index 0 is the empty uuid: history from
+  /// before transcripts recorded an owner.
+  private var accounts: [String] = [""]
+  private var accountIndex: [String: Int] = ["": 0]
   private var pending = Set<String>()
   private var pendingWork: DispatchWorkItem?
   private var saveWork: DispatchWorkItem?
@@ -95,6 +101,9 @@ final class Usage {
     /// Hashes of the last few message ids, so a reply split over lines that straddle two
     /// reads is still counted once.
     var recent: [UInt64]
+    /// Account index of the last owner line read, so an incremental read continues the
+    /// attribution. 0 when the file has none (older sessions, subagents).
+    var account = 0
   }
 
   // MARK: - Public (main thread)
@@ -181,6 +190,8 @@ final class Usage {
       if !gone.isEmpty { scheduleSave() }
       return
     }
+    // Parents before subagents, so a subagent's first read inherits its session's account.
+    found.sort { Self.isSubagent($1.0) && !Self.isSubagent($0.0) }
     // A long first read reports progress; a few changed files don't.
     let showProgress = total > 64 << 20
     var done: Int64 = 0
@@ -219,7 +230,8 @@ final class Usage {
   /// Reads `rel` from its saved offset to the last complete line. Returns bytes read.
   @discardableResult
   private func read(_ rel: String, size: Int64, mtime: Int64, reader: Reader) -> Int64 {
-    var state = files[rel] ?? FileState(size: 0, mtime: 0, offset: 0, recent: [])
+    var state = files[rel] ?? FileState(size: 0, mtime: 0, offset: 0, recent: [],
+                                        account: Self.inheritedAccount(rel, from: files))
     // Transcripts only grow. A file that shrank was replaced; skip what's there rather than
     // count it twice.
     if size < state.offset { state.offset = size }
@@ -228,14 +240,24 @@ final class Usage {
     defer { close(fd) }
     _ = fcntl(fd, F_NOCACHE, 1) // one pass over gigabytes shouldn't evict the user's file cache
     let start = state.offset
-    var ctx = LineContext(usage: self, recent: state.recent)
-    state.offset = reader.lines(fd: fd, from: start) { ctx.handle($0) }
+    var ctx = LineContext(usage: self, recent: state.recent, account: state.account)
+    state.offset = reader.lines(fd: fd, from: start) { ctx.handle($0, owner: $1) }
     state.recent = ctx.recent
+    state.account = ctx.account
     state.size = size
     state.mtime = mtime
     files[rel] = state
     return state.offset - start
   }
+
+  /// A subagent transcript has no owner lines of its own; it starts on its session's account.
+  /// Subagents live in `<session uuid>/subagents/`, the session itself in `<uuid>.jsonl`.
+  private static func inheritedAccount(_ rel: String, from files: [String: FileState]) -> Int {
+    guard let r = rel.range(of: "/subagents/") else { return 0 }
+    return files[String(rel[..<r.lowerBound]) + ".jsonl"]?.account ?? 0
+  }
+
+  private static func isSubagent(_ rel: String) -> Bool { rel.contains("/subagents/") }
 
   // MARK: - Lines
 
@@ -247,16 +269,29 @@ final class Usage {
     var lastModelIndex = 0
     var lastCwd: [UInt8] = []
     var lastProject = 0
+    /// Account of the last owner line seen; usage lines join it.
+    var account: Int
 
-    init(usage: Usage, recent: [UInt64]) {
+    init(usage: Usage, recent: [UInt64], account: Int) {
       self.usage = usage
       self.recent = recent
+      self.account = account
     }
 
     /// Key order differs between Claude Code versions (`type` and `timestamp` come first in
     /// some lines, last in others), so top-level fields are taken from the end of the line,
     /// where tool inputs inside the message can't shadow them.
-    mutating func handle(_ line: UnsafeRawBufferPointer) {
+    mutating func handle(_ line: UnsafeRawBufferPointer, owner: Bool) {
+      if owner {
+        // Owner lines open with the type key; a line matching the marker anywhere else is
+        // pasted content and carries no account.
+        guard line.count > 40, line[0] == 0x7B,
+              Scan.find(UnsafeRawBufferPointer(rebasing: line[..<40]), Scan.ownerType, from: 0) != nil,
+              let uuid = Scan.string(line, after: Scan.accountUuid, from: 0, to: line.count)
+        else { return }
+        account = usage.internAccount(String(decoding: uuid, as: UTF8.self))
+        return
+      }
       guard let u = Scan.find(line, Scan.usage, from: 0) else { return }
       let tail = UnsafeRawBufferPointer(rebasing: line[u...])
       guard Scan.isAssistant(line),
@@ -309,7 +344,7 @@ final class Usage {
         + Double(w1) * price.write1h + Double(t.cacheRead) * price.cacheRead) / 1_000_000
 
       let hour = UInt64(max(0, time / 3600))
-      let key = hour << 32 | UInt64(lastModelIndex) << 20 | UInt64(lastProject)
+      let key = hour << 32 | UInt64(account) << 24 | UInt64(lastModelIndex) << 14 | UInt64(lastProject)
       usage.buckets[key, default: Totals()].add(t)
     }
   }
@@ -386,6 +421,8 @@ final class Usage {
 
   fileprivate func internModel(_ id: String) -> Int {
     if let i = modelIndex[id] { return i }
+    // The bucket key gives the model 10 bits; beyond that, names share the last slot.
+    guard models.count < (1 << 10) - 1 else { return modelIndex[id] ?? 0 }
     models.append(id)
     modelIndex[id] = models.count - 1
     modelPrice.append(Self.prices.firstIndex { id.hasPrefix($0.prefix) } ?? -1)
@@ -394,9 +431,20 @@ final class Usage {
 
   fileprivate func internProject(_ name: String) -> Int {
     if let i = projectIndex[name] { return i }
+    // The bucket key gives the project 14 bits.
+    guard projects.count < (1 << 14) - 1 else { return projectIndex[name] ?? 0 }
     projects.append(name)
     projectIndex[name] = projects.count - 1
     return projects.count - 1
+  }
+
+  fileprivate func internAccount(_ uuid: String) -> Int {
+    if let i = accountIndex[uuid] { return i }
+    // The bucket key gives the account 8 bits.
+    guard accounts.count < (1 << 8) - 1 else { return accountIndex[uuid] ?? 0 }
+    accounts.append(uuid)
+    accountIndex[uuid] = accounts.count - 1
+    return accounts.count - 1
   }
 
   private func prune() {
@@ -488,6 +536,7 @@ final class Usage {
     s.trend = Array(repeating: 0, count: period == .today ? 24 : periodDays)
     var byModel: [Int: Double] = [:]
     var byProject: [Int: Double] = [:]
+    var byAccount: [Int: Double] = [:]
     var activeHours: [UInt64: Double] = [:]
     let todayStart = today.timeIntervalSince1970
     let firstDayIndexOfPeriod = dayCount - periodDays
@@ -501,8 +550,9 @@ final class Usage {
       if day >= 0 && day < dayCount { s.days[day] += t.cost }
       guard at >= periodStart else { continue }
       s.totals.add(t)
-      byModel[Int(key >> 20 & 0xFFF), default: 0] += t.cost
-      byProject[Int(key & 0xFFFFF), default: 0] += t.cost
+      byModel[Int(key >> 14 & 0x3FF), default: 0] += t.cost
+      byProject[Int(key & 0x3FFF), default: 0] += t.cost
+      byAccount[Int(key >> 24 & 0xFF), default: 0] += t.cost
       if period == .today {
         s.trend[min(23, max(0, Int((at - todayStart) / 3600)))] += t.cost
       } else if day - firstDayIndexOfPeriod >= 0 && day - firstDayIndexOfPeriod < periodDays {
@@ -518,6 +568,7 @@ final class Usage {
     s.modelShares = s.models.map { $0.cost / total }
     s.models = Array(s.models.prefix(3))
     s.projects = Array(byProject.map { (projects[$0.key], $0.value) }.sorted { $0.cost > $1.cost }.prefix(3))
+    s.accounts = byAccount.map { (accounts[$0.key], $0.value) }.sorted { $0.cost > $1.cost }
     s.unknownModels = byModel.keys.filter { modelPrice[$0] < 0 }.map { models[$0] }
 
     if period == .today {
@@ -563,7 +614,7 @@ final class Usage {
 
   // MARK: - Cache file
 
-  private static let magic: UInt64 = 0x4E_55_53_47_00_00_00_03 // "NUSG" v3: messages deduped across files
+  private static let magic: UInt64 = 0x4E_55_53_47_00_00_00_04 // "NUSG" v4: buckets carry the account
 
   private func scheduleSave() {
     saveWork?.cancel()
@@ -580,10 +631,13 @@ final class Usage {
     models.forEach { w.str($0) }
     w.u64(UInt64(projects.count))
     projects.forEach { w.str($0) }
+    w.u64(UInt64(accounts.count))
+    accounts.forEach { w.str($0) }
     w.u64(UInt64(files.count))
     for (rel, f) in files {
       w.str(rel)
       w.i64(f.size); w.i64(f.mtime); w.i64(f.offset)
+      w.u64(UInt64(f.account))
       w.u64(UInt64(f.recent.count))
       f.recent.forEach { w.u64($0) }
     }
@@ -604,11 +658,12 @@ final class Usage {
     guard r.u64() == Self.magic else { return startOver() }
     for _ in 0..<r.count() { _ = internModel(r.str()) }
     for _ in 0..<r.count() { _ = internProject(r.str()) }
+    for _ in 0..<r.count() { _ = internAccount(r.str()) }
     let n = r.count()
     files.reserveCapacity(n)
     for _ in 0..<n {
       let rel = r.str()
-      var f = FileState(size: r.i64(), mtime: r.i64(), offset: r.i64(), recent: [])
+      var f = FileState(size: r.i64(), mtime: r.i64(), offset: r.i64(), recent: [], account: Int(r.u64()))
       for _ in 0..<min(8, r.count()) { f.recent.append(r.u64()) }
       files[rel] = f
     }
@@ -619,7 +674,8 @@ final class Usage {
       buckets[k] = Totals(cost: r.f64(), input: r.i64(), output: r.i64(), cacheRead: r.i64(), cacheWrite: r.i64())
     }
     if r.failed { // damaged: start over
-      files = [:]; buckets = [:]; models = []; modelIndex = [:]; modelPrice = []; projects = []; projectIndex = [:]
+      files = [:]; buckets = [:]; models = []; modelIndex = [:]; modelPrice = []
+      projects = []; projectIndex = [:]; accounts = [""]; accountIndex = ["": 0]
       return startOver()
     }
     seenMap = try? Data(contentsOf: Self.seenURL, options: .alwaysMapped)
@@ -672,9 +728,9 @@ private final class Reader {
   func free() { buf.deallocate() }
 
   /// Returns the file offset just past the last complete line.
-  func lines(fd: Int32, from start: Int64, _ handle: (UnsafeRawBufferPointer) -> Void) -> Int64 {
+  func lines(fd: Int32, from start: Int64, _ handle: (UnsafeRawBufferPointer, Bool) -> Void) -> Int64 {
     let cap = capacity
-    let markerLength = Scan.usage.count
+    let markerLength = max(Scan.usage.count, Scan.ownerType.count)
     var fileOffset = start // offset of buf[0]
     var filled = 0
     var skipping = false // inside a line longer than the buffer
@@ -710,12 +766,12 @@ private final class Reader {
 
       var pos = 0
       var lastLineEnd = 0 // bytes fully handled
-      while let hit = Scan.marker(region, from: pos) {
+      while let (hit, owner) = Scan.marker(region, from: pos) {
         guard let nl = memchr(buf + hit, 0x0A, filled - hit) else { break }
         let end = buf.distance(to: nl)
         var lineStart = lastLineEnd
         while let p = memchr(buf + lineStart, 0x0A, hit - lineStart) { lineStart = buf.distance(to: p) + 1 }
-        handle(UnsafeRawBufferPointer(rebasing: region[lineStart..<end]))
+        handle(UnsafeRawBufferPointer(rebasing: region[lineStart..<end]), owner)
         pos = end + 1
         lastLineEnd = pos
       }
@@ -740,13 +796,13 @@ private final class Reader {
     return skipping ? skipStart : fileOffset
   }
 
-  private func readLong(fd: Int32, from: Int64, to: Int64, _ handle: (UnsafeRawBufferPointer) -> Void) {
+  private func readLong(fd: Int32, from: Int64, to: Int64, _ handle: (UnsafeRawBufferPointer, Bool) -> Void) {
     let len = Int(to - from)
     guard len > 0, len < 64 << 20 else { return }
     let p = UnsafeMutableRawPointer.allocate(byteCount: len, alignment: 16)
     defer { p.deallocate() }
     guard pread(fd, p, len, from) == len else { return }
-    handle(UnsafeRawBufferPointer(start: p, count: len))
+    handle(UnsafeRawBufferPointer(start: p, count: len), false)
   }
 
   private static func lastNewline(_ p: UnsafeMutableRawPointer, from: Int, to: Int) -> Int? {
@@ -772,6 +828,9 @@ private enum Scan {
   static let requestID = Array(#""requestId":""#.utf8)
   static let timestamp = Array(#""timestamp":""#.utf8)
   static let cwd = Array(#""cwd":""#.utf8)
+  /// The type value of the one-line session-owner records, which carry the account uuid.
+  static let ownerType = Array(#""type":"session-owner""#.utf8)
+  static let accountUuid = Array(#""accountUuid":""#.utf8)
   static let input = Array(#""input_tokens":"#.utf8)
   static let output = Array(#""output_tokens":"#.utf8)
   static let cacheRead = Array(#""cache_read_input_tokens":"#.utf8)
@@ -788,29 +847,48 @@ private enum Scan {
     }
   }
 
-  /// `find(hay, usage, from:)`, 16 bytes at a time: a candidate needs "u" at its second byte
-  /// and "{" at its ninth, which almost no other position in a transcript has. Several
-  /// times faster than memmem, which matters across gigabytes.
-  static func marker(_ hay: UnsafeRawBufferPointer, from: Int) -> Int? {
+  /// `find(hay, usage, from:)`, 16 bytes at a time, for the usage marker `"usage":{` and the
+  /// owner marker `"type":"session-owner"` at once: a candidate needs "u" or "t" at its
+  /// second byte and "{" or "s" at its ninth, which almost no other position in a transcript
+  /// has. (`'u'|1 == 't'|1`, `'{' & 0xF7 == 's' & 0xF7`, so one comparison pair covers both.)
+  /// Several times faster than memmem, which matters across gigabytes. Returns the position
+  /// and whether it marked an owner line rather than a usage one.
+  static func marker(_ hay: UnsafeRawBufferPointer, from: Int) -> (pos: Int, owner: Bool)? {
     guard let base = hay.baseAddress else { return nil }
     let n = hay.count
-    let u = SIMD16<UInt8>(repeating: 0x75), brace = SIMD16<UInt8>(repeating: 0x7B)
+    let one = SIMD16<UInt8>(repeating: 1), sMask = SIMD16<UInt8>(repeating: 0xF7)
+    let u = SIMD16<UInt8>(repeating: 0x75), s = SIMD16<UInt8>(repeating: 0x73)
     var i = from
-    while i + 24 <= n {
-      let a = base.loadUnaligned(fromByteOffset: i + 1, as: SIMD16<UInt8>.self)
-      let b = base.loadUnaligned(fromByteOffset: i + 8, as: SIMD16<UInt8>.self)
-      let m = (a .== u) .& (b .== brace)
+    // 40: a lane at j < 16 compares 23 owner bytes from i + j, so i + 38 must stay in bounds.
+    while i + 40 <= n {
+      let a = base.loadUnaligned(fromByteOffset: i + 1, as: SIMD16<UInt8>.self) | one
+      let b = base.loadUnaligned(fromByteOffset: i + 8, as: SIMD16<UInt8>.self) & sMask
+      let m = (a .== u) .& (b .== s)
       if any(m) {
-        for j in 0..<16 where m[j] && memcmp(base + i + j, usageBytes, 9) == 0 { return i + j }
+        for j in 0..<16 where m[j] {
+          if memcmp(base + i + j, usageBytes, usage.count) == 0 { return (i + j, false) }
+          if memcmp(base + i + j, ownerBytes, ownerType.count) == 0 { return (i + j, true) }
+        }
       }
       i += 16
     }
-    return i < n ? find(hay, usage, from: i) : nil
+    guard i < n else { return nil }
+    let u2 = find(hay, usage, from: i)
+    let o2 = find(hay, ownerType, from: i)
+    if u2 == nil { return o2.map { ($0, true) } }
+    if o2 == nil { return u2.map { ($0, false) } }
+    return u2! < o2! ? (u2!, false) : (o2!, true)
   }
 
   private static let usageBytes: UnsafeMutableRawPointer = {
-    let p = UnsafeMutableRawPointer.allocate(byteCount: 9, alignment: 1)
-    usage.withUnsafeBytes { p.copyMemory(from: $0.baseAddress!, byteCount: 9) }
+    let p = UnsafeMutableRawPointer.allocate(byteCount: usage.count, alignment: 1)
+    usage.withUnsafeBytes { p.copyMemory(from: $0.baseAddress!, byteCount: usage.count) }
+    return p
+  }()
+
+  private static let ownerBytes: UnsafeMutableRawPointer = {
+    let p = UnsafeMutableRawPointer.allocate(byteCount: ownerType.count, alignment: 1)
+    ownerType.withUnsafeBytes { p.copyMemory(from: $0.baseAddress!, byteCount: ownerType.count) }
     return p
   }()
 

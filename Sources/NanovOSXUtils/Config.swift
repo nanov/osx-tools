@@ -36,6 +36,18 @@ struct Binding: Decodable {
 
 struct Config: Decodable {
   let bindings: [Binding]
+  /// Claude account uuid → the name the dashboard shows for it. Without an entry, the
+  /// dashboard uses the account's email once it has seen it, else the uuid's first eight
+  /// characters.
+  let accountNames: [String: String]
+
+  private enum K: String, CodingKey { case bindings, accountNames }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: K.self)
+    bindings = try c.decode([Binding].self, forKey: .bindings)
+    accountNames = (try? c.decodeIfPresent([String: String].self, forKey: .accountNames)) ?? [:]
+  }
 
   /// Bindings a config written before these actions existed still gets.
   static let implicit: [(keys: String, action: Action)] = [
@@ -69,7 +81,8 @@ struct Config: Decodable {
       { "keys": "ctrl+alt+cmd+k",     "action": "toggleKeepAwake" },
       { "keys": "ctrl+v",             "action": "clipboardHistory" },
       { "keys": "shift+alt+cmd+v",    "action": "pastePlain" }
-    ]
+    ],
+    "accountNames": {}
   }
 
   """
